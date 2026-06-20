@@ -8,14 +8,15 @@ from anthropic import AsyncAnthropic
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from datetime import date
+
 from coach.prompts import build_cached_system
 
 PROJECT_ROOT = Path(__file__).parent.parent
 
-CACHED_SYSTEM = build_cached_system()
-
 
 async def run_agent():
+    cached_system = build_cached_system(f"Today's date is {date.today().strftime('%Y-%m-%d')}.")
     server_script = str(PROJECT_ROOT / "strava_mcp" / "server.py")
 
     server_params = StdioServerParameters(
@@ -68,7 +69,7 @@ async def run_agent():
                     response = await client.messages.create(
                         model="claude-sonnet-4-6",
                         max_tokens=4096,
-                        system=CACHED_SYSTEM,
+                        system=cached_system,
                         tools=anthropic_tools,
                         messages=messages,
                     )

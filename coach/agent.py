@@ -145,13 +145,15 @@ class CoachSession:
         self._exit_stack = AsyncExitStack()
 
     def _build_system(self, chat_id: int) -> list:
-        """Build the system prompt, injecting known facts about the athlete."""
+        """Build the system prompt, injecting today's date and known facts about the athlete."""
+        from datetime import date
+        today = date.today().strftime("%Y-%m-%d")
         facts = self._memories.get(chat_id, [])
-        extra = ""
+        extra_parts = [f"Today's date is {today}."]
         if facts:
             facts_text = "\n".join(f"- {f}" for f in facts)
-            extra = f"\n\nWhat you already know about this athlete:\n{facts_text}"
-        return build_cached_system(extra)
+            extra_parts.append(f"\nWhat you already know about this athlete:\n{facts_text}")
+        return build_cached_system("\n".join(extra_parts))
 
     async def _handle_save_memory(self, chat_id: int, fact: str) -> str:
         """Persist a new memory fact and return a confirmation."""

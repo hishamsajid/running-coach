@@ -7,6 +7,7 @@ import json
 import logging
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -65,10 +66,15 @@ def get_client() -> StravaClient:
 
 @mcp.tool()
 def get_current_timestamp() -> str:
-    """Return the current Unix timestamp (seconds since epoch) and the current UTC date.
-    Use this before computing date ranges for list_activities."""
+    """Return the current Unix timestamp and human-readable UTC date.
+    Always call this before computing date ranges for list_activities."""
     now = int(time.time())
-    return json.dumps({"unix_timestamp": now})
+    dt = datetime.utcnow()
+    return json.dumps({
+        "unix_timestamp": now,
+        "current_date_utc": dt.strftime("%Y-%m-%d"),
+        "current_year": dt.year,
+    })
 
 
 @mcp.tool()
@@ -106,6 +112,12 @@ def list_activities(
 ) -> str:
     """List the athlete's activities (summary level).
 
+    Always call get_current_timestamp() first to get the current date and Unix time.
+    Use the returned unix_timestamp as the anchor for all date-range calculations.
+    For queries about the user's "latest", "current", or "today's" run, anchor
+    after_timestamp to the current year to avoid returning last year's data.
+    For trend or pattern analysis, use whatever date range the question requires.
+
     Each activity includes: id, name, type, sport_type, workout_type, start_date,
     start_date_local, distance (metres), moving_time (seconds),
     total_elevation_gain (metres), average_speed (m/s), average_heartrate,
@@ -116,7 +128,6 @@ def list_activities(
     response size manageable; increase only when a broader history is needed.
 
     To get runs from the last 30 days, compute after_timestamp as (current Unix time - 2592000).
-    Call the get_current_timestamp tool to get the current Unix time.
     """
     activities = get_client().list_activities(
         before=before_timestamp,
