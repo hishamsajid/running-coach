@@ -35,7 +35,7 @@ Conversation history and athlete memory are persisted per chat in PostgreSQL (wh
 - A [Strava account](https://www.strava.com) with activities logged
 - An [Anthropic API key](https://console.anthropic.com)
 - A Telegram bot token (for the bot; optional for CLI-only use)
-- PostgreSQL database (optional — for persistent chat history; included in the Docker Compose setup)
+- PostgreSQL database (optional — for persistent chat history; see the Docker Compose setup below)
 
 ## Setup
 
@@ -115,50 +115,118 @@ Type your questions at the prompt. Type `quit` to exit.
 
 ## Deploying with Docker Compose
 
-Runs the bot and PostgreSQL on your own server. The bot polls Telegram, so no inbound ports or domain are needed. Only run one copy of the bot per Telegram token.
+Runs the bot on your own server, using a PostgreSQL container that other apps can share:
 
-### 1. Configure
+```
+~/stack/postgres/        # shared PostgreSQL
+~/apps/running-coach/    # this repo
+```
 
-On the server, clone the repo and create the two files that are not committed:
+The two are separate Compose projects connected by a Docker network called `infra`. The bot polls Telegram, so no inbound ports or domain are needed. Only run one copy of the bot per Telegram token.
+
+### 1. Create the shared network
 
 ```bash
+docker network create infra
+```
+
+### 2. Set up PostgreSQL
+
+```bash
+mkdir -p ~/stack/postgres && cd ~/stack/postgres
+echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env   # admin password; run once only
+chmod 600 .env
+```
+
+Create `~/stack/postgres/docker-compose.yml`:
+
+```yaml
+name: postgres
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
+      interval: 5s
+      retries: 10
+    networks: [infra]
+volumes:
+  pgdata:
+networks:
+  infra:
+    external: true
+```
+
+```bash
+docker compose up -d --wait
+```
+
+### 3. Configure the bot
+
+```bash
+git clone <repo-url> ~/apps/running-coach
+cd ~/apps/running-coach
 cp .env.example .env
 echo '{"access_token": null, "refresh_token": null, "expires_at": 0}' > .tokens.json
 chmod 600 .env .tokens.json
 ```
 
-Fill in `.env`, including `POSTGRES_PASSWORD` (letters and digits only) and `TZ`. The container runs as uid 1000, which must own `.tokens.json`.
+Fill in `.env`, including `TZ` and `POSTGRES_PASSWORD`. This is the password for the bot's own database user, not the admin password above. Use letters and digits only, for example from `openssl rand -hex 24`.
 
-### 2. Build and authenticate with Strava
+`.tokens.json` must exist before the first start, and be owned by uid 1000, which the container runs as.
+
+### 4. Create the bot's database
 
 ```bash
-docker compose build
+PW=$(grep ^POSTGRES_PASSWORD .env | cut -d'"' -f2)
+docker exec postgres-postgres-1 psql -U postgres -c "CREATE USER coach PASSWORD '$PW'"
+docker exec postgres-postgres-1 psql -U postgres -c "CREATE DATABASE coach OWNER coach"
+docker exec postgres-postgres-1 psql -U postgres -c "REVOKE CONNECT ON DATABASE coach FROM PUBLIC"
 ```
 
-Then, from a computer with a browser, connect with the callback port forwarded and run the login:
+### 5. Authenticate with Strava
+
+From a computer with a browser, connect with the callback port forwarded:
 
 ```bash
 ssh -L 8282:127.0.0.1:8282 <user>@<server>
-cd running-coach
+```
+
+Then, on the server:
+
+```bash
+cd ~/apps/running-coach
+docker compose build
 docker compose run --rm auth
 ```
 
 Open the printed URL in your browser and approve access. Tokens are saved to `.tokens.json` and refreshed automatically.
 
-### 3. Start
+### 6. Start
 
 ```bash
 docker compose up -d
-docker compose logs -f bot
+docker compose logs bot | grep "Database pool initialised"
 ```
 
-The database tables are created on first startup, and both containers restart after a reboot.
+The bot waits for PostgreSQL, then creates its tables on first startup. Both containers restart after a reboot.
 
-### Updating and backups
+### Updating
 
 ```bash
+cd ~/apps/running-coach
 git pull && docker compose up -d --build
-docker compose exec -T db pg_dump -U coach coach > backup.sql
+```
+
+### Backups
+
+```bash
+docker exec postgres-postgres-1 pg_dump -U postgres coach > coach-backup.sql
 ```
 
 ## Project Structure
@@ -171,7 +239,7 @@ running-coach/
 ├── config.py                    # Credential + token management
 ├── Procfile                     # Start command for Procfile-based hosts
 ├── Dockerfile                   # Bot container image
-├── docker-compose.yml           # Bot + PostgreSQL for self-hosting
+├── docker-compose.yml           # Bot service for self-hosting
 ├── requirements.txt
 ├── .env.example                 # Environment variable template
 ├── db.py                        # PostgreSQL connection pool + history/memory CRUD
@@ -200,4 +268,14 @@ The MCP server exposes these tools to Claude:
 | `get_activity_zones` | HR and pace zone distribution for an activity |
 | `save_memory` | Persist an important fact about the athlete across conversations |
 
+## Roadmap
 
+### Planned: move from Strava to Garmin
+
+The plan is to replace Strava with Garmin's official [Personal API](https://developer.garmin.com/gc-developer-program/personal/personal-api/) as the source of training data.
+
+- **Why:** Strava can mark an API app as inactive, reportedly when its owner has no paid subscription. Requests then fail with `403 Forbidden` and `"code": "Inactive"`. Garmin's API also offers health data alongside activities.
+- **What changes:** the Strava client, MCP tools and OAuth login, plus the related config and prompt text. Telegram, Claude, PostgreSQL and athlete memory stay the same.
+- **Still to confirm:** whether splits, laps and heart rate zones are available, and how far back the history goes.
+
+Until then, the bot needs an active Strava API app.

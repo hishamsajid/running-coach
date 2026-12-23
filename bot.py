@@ -37,6 +37,10 @@ logging.basicConfig(
     level=logging.INFO,
     stream=sys.stdout,
 )
+# Request URLs contain the Telegram bot token, so keep the HTTP clients' INFO logs out
+for _name in ("httpx", "httpx2"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
+
 logger = logging.getLogger(__name__)
 
 # Single shared session — one MCP subprocess for the whole bot lifetime
