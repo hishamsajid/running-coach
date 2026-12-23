@@ -7,39 +7,26 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      DATABASE_URL: postgresql://coach:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/coach
+      DATABASE_URL: postgresql://coach:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/coach
       TZ: ${TZ:-UTC}
     volumes:
-      # Must exist on the host first, otherwise Docker creates a directory
       - ./.tokens.json:/app/.tokens.json
-    depends_on:
-      # The bot falls back to in-memory storage if the database isn't ready
-      db:
-        condition: service_healthy
-    logging: &logging
+    networks: [infra]
+    command:
+      - sh
+      - -c
+      - |
+        until python -c "import socket; socket.create_connection(('postgres', 5432), 2)" 2>/dev/null; do
+          echo "waiting for postgres"; sleep 2
+        done
+        exec python bot.py
+    logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
 
-  db:
-    image: postgres:17
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: coach
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
-      POSTGRES_DB: coach
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U coach -d coach"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-    logging: *logging
-
   # One-time Strava login: docker compose run --rm auth
-  # Host networking lets the OAuth callback on localhost:8282 reach the container.
   auth:
     image: running-coach
     profiles: ["setup"]
@@ -49,5 +36,6 @@ services:
       - ./.tokens.json:/app/.tokens.json
     command: ["python", "auth.py"]
 
-volumes:
-  pgdata:
+networks:
+  infra:
+    external: true
