@@ -35,7 +35,7 @@ Conversation history and athlete memory are persisted per chat in PostgreSQL (wh
 - A [Strava account](https://www.strava.com) with activities logged
 - An [Anthropic API key](https://console.anthropic.com)
 - A Telegram bot token (for the bot; optional for CLI-only use)
-- PostgreSQL database (optional — for persistent chat history; required on Railway)
+- PostgreSQL database (optional — for persistent chat history; included in the Docker Compose setup)
 
 ## Setup
 
@@ -79,7 +79,7 @@ TELEGRAM_BOT_TOKEN=""        # from @BotFather
 TELEGRAM_ALLOWED_USER_ID=""  # from @userinfobot
 ```
 
-`DATABASE_URL`, `STRAVA_ACCESS_TOKEN`, `STRAVA_REFRESH_TOKEN`, and `STRAVA_TOKEN_EXPIRES_AT` are only needed for Railway deployment — see the deploying section below.
+`POSTGRES_PASSWORD` and `TZ` are only needed for the Docker Compose deployment — see the deploying section below.
 
 ### 5. Authenticate with Strava
 
@@ -113,48 +113,53 @@ python cli.py
 
 Type your questions at the prompt. Type `quit` to exit.
 
-## Deploying to Railway
+## Deploying with Docker Compose
 
-### 1. Push to GitHub
+Runs the bot and PostgreSQL on your own server. The bot polls Telegram, so no inbound ports or domain are needed. Only run one copy of the bot per Telegram token.
+
+### 1. Configure
+
+On the server, clone the repo and create the two files that are not committed:
 
 ```bash
-git add .
-git commit -m "Initial commit"
-git push
+cp .env.example .env
+echo '{"access_token": null, "refresh_token": null, "expires_at": 0}' > .tokens.json
+chmod 600 .env .tokens.json
 ```
 
-### 2. Create a Railway project
+Fill in `.env`, including `POSTGRES_PASSWORD` (letters and digits only) and `TZ`. The container runs as uid 1000, which must own `.tokens.json`.
 
-1. Go to [railway.app](https://railway.app) and create a new project
-2. Connect your GitHub repository
-3. Railway will auto-detect Python and install `requirements.txt`
+### 2. Build and authenticate with Strava
 
-### 3. Add a PostgreSQL database
+```bash
+docker compose build
+```
 
-In your Railway project → **New** → **Database** → **PostgreSQL**. Railway will automatically inject `DATABASE_URL` into your service. The bot creates the required tables (`chat_history`, `user_memory`) on first startup.
+Then, from a computer with a browser, connect with the callback port forwarded and run the login:
 
-Alternatively, use a free external Postgres provider such as [Neon](https://neon.tech) and set `DATABASE_URL` manually in Railway variables.
+```bash
+ssh -L 8282:127.0.0.1:8282 <user>@<server>
+cd running-coach
+docker compose run --rm auth
+```
 
-### 4. Set environment variables in Railway
+Open the printed URL in your browser and approve access. Tokens are saved to `.tokens.json` and refreshed automatically.
 
-In your Railway service → **Variables**, add everything from `.env` plus your Strava tokens (since `.tokens.json` is not committed):
+### 3. Start
 
-| Variable | Where to get it |
-|---|---|
-| `ANTHROPIC_API_KEY` | [console.anthropic.com](https://console.anthropic.com) |
-| `STRAVA_CLIENT_ID` | [strava.com/settings/api](https://www.strava.com/settings/api) |
-| `STRAVA_CLIENT_SECRET` | [strava.com/settings/api](https://www.strava.com/settings/api) |
-| `TELEGRAM_BOT_TOKEN` | [@BotFather](https://t.me/BotFather) |
-| `TELEGRAM_ALLOWED_USER_ID` | [@userinfobot](https://t.me/userinfobot) |
-| `STRAVA_ACCESS_TOKEN` | from local `.tokens.json` → `access_token` |
-| `STRAVA_REFRESH_TOKEN` | from local `.tokens.json` → `refresh_token` |
-| `STRAVA_TOKEN_EXPIRES_AT` | from local `.tokens.json` → `expires_at` |
+```bash
+docker compose up -d
+docker compose logs -f bot
+```
 
-Run `auth.py` locally first to generate `.tokens.json`, then copy the values above.
+The database tables are created on first startup, and both containers restart after a reboot.
 
-### 5. Deploy
+### Updating and backups
 
-Railway deploys automatically on every push to your connected branch. The `Procfile` tells Railway to run `python bot.py` as a worker process.
+```bash
+git pull && docker compose up -d --build
+docker compose exec -T db pg_dump -U coach coach > backup.sql
+```
 
 ## Project Structure
 
@@ -164,7 +169,9 @@ running-coach/
 ├── cli.py                       # CLI entry point
 ├── bot.py                       # Telegram bot entry point
 ├── config.py                    # Credential + token management
-├── Procfile                     # Railway start command
+├── Procfile                     # Start command for Procfile-based hosts
+├── Dockerfile                   # Bot container image
+├── docker-compose.yml           # Bot + PostgreSQL for self-hosting
 ├── requirements.txt
 ├── .env.example                 # Environment variable template
 ├── db.py                        # PostgreSQL connection pool + history/memory CRUD

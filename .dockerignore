@@ -1,0 +1,15 @@
+.git
+.gitignore
+.dockerignore
+.env
+.env.*
+.tokens.json
+__pycache__/
+*.pyc
+.venv/
+venv/
+Dockerfile
+docker-compose.yml
+*.md
+header.svg
+=*
