@@ -3,6 +3,7 @@
 Usage:
     python auth.py
 """
+import sys
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -39,6 +40,8 @@ class _CallbackHandler(BaseHTTPRequestHandler):
 
 def authenticate():
     config = get_config()
+    if not config.client_id or not config.client_secret:
+        sys.exit("Set STRAVA_CLIENT_ID and STRAVA_CLIENT_SECRET in .env first.")
 
     auth_url = (
         f"https://www.strava.com/oauth/authorize"

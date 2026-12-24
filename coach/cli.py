@@ -11,13 +11,14 @@ from mcp.client.stdio import stdio_client
 from datetime import date
 
 from coach.prompts import build_cached_system
+from config import SOURCE_NAMES
 
 PROJECT_ROOT = Path(__file__).parent.parent
 
 
-async def run_agent():
-    cached_system = build_cached_system(f"Today's date is {date.today().strftime('%Y-%m-%d')}.")
-    server_script = str(PROJECT_ROOT / "strava_mcp" / "server.py")
+async def run_agent(source: str):
+    cached_system = build_cached_system(source, f"Today's date is {date.today().strftime('%A %Y-%m-%d')}.")
+    server_script = str(PROJECT_ROOT / f"{source}_mcp" / "server.py")
 
     server_params = StdioServerParameters(
         command=sys.executable,
@@ -44,7 +45,7 @@ async def run_agent():
             messages = []
             event_loop = asyncio.get_event_loop()
 
-            print("Running Coach is ready. Ask me anything about your training.")
+            print(f"Running Coach is ready, using {SOURCE_NAMES[source]}. Ask me anything about your training.")
             print("Type 'quit' to exit.\n")
 
             while True:

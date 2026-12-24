@@ -1,7 +1,7 @@
 """Telegram bot entry point for the Running Coach.
 
 Usage:
-    # First time setup (if not done already):
+    # First time setup, for Strava only (Garmin just needs GARMIN_API_KEY in .env):
     python auth.py
 
     # Run the bot:
@@ -16,10 +16,11 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent / ".env")
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -28,7 +29,7 @@ from telegram.ext import (
 
 from anthropic import RateLimitError
 
-from config import get_config
+from config import SOURCE_NAMES, SOURCE_SETUP_HELP, get_config
 from coach.agent import CoachSession
 import db
 
@@ -43,7 +44,7 @@ for _name in ("httpx", "httpx2"):
 
 logger = logging.getLogger(__name__)
 
-# Single shared session — one MCP subprocess for the whole bot lifetime
+# Single shared session — one MCP subprocess per data source for the whole bot lifetime
 _coach: CoachSession | None = None
 
 # Telegram max message length
@@ -78,6 +79,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "Running Coach is ready! Ask me anything about your training.\n\n"
+        "/source — switch between Strava and Garmin\n"
         "/reset — clear conversation history\n"
         "/memory — view what I remember about you\n"
         "/clearmemory — wipe my memory"
@@ -94,7 +96,7 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_memory(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _is_allowed(update):
         return
-    facts = _coach.get_memory(update.effective_chat.id)
+    facts = await _coach.get_memory(update.effective_chat.id)
     if not facts:
         await update.message.reply_text(
             "No memory yet. Chat with me and I'll start remembering things about your training."
@@ -111,13 +113,58 @@ async def cmd_clearmemory(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Memory cleared. I've forgotten everything I knew about you.")
 
 
+async def cmd_source(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_allowed(update):
+        return
+    current = await _coach.get_source(update.effective_chat.id)
+    sources = _coach.available_sources()
+    if len(sources) == 1:
+        await update.message.reply_text(
+            f"I'm using {SOURCE_NAMES[current]}, the only data source available right now."
+        )
+        return
+    buttons = [
+        InlineKeyboardButton(
+            f"✓ {SOURCE_NAMES[s]}" if s == current else SOURCE_NAMES[s],
+            callback_data=f"source:{s}",
+        )
+        for s in sources
+    ]
+    await update.message.reply_text(
+        f"I'm using {SOURCE_NAMES[current]}. Which source should I use?\n\n"
+        "Switching clears our conversation, but I'll keep what I remember about you.",
+        reply_markup=InlineKeyboardMarkup([buttons]),
+    )
+
+
+async def handle_source_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_allowed(update):
+        return
+    query = update.callback_query
+    await query.answer()  # stops the button's loading animation
+    source = query.data.split(":", 1)[1]
+    try:
+        changed = await _coach.set_source(update.effective_chat.id, source)
+    except ValueError:
+        # An old button for a source that has since been removed
+        await query.edit_message_text("That source isn't available any more. Try /source again.")
+        return
+    name = SOURCE_NAMES[source]
+    await query.edit_message_text(
+        f"Switched to {name}. Fresh conversation, same memory of you."
+        if changed
+        else f"Still using {name}. Nothing changed."
+    )
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _is_allowed(update):
         return
     chat_id = update.effective_chat.id
     user_message = update.message.text
 
-    status = await update.message.reply_text("Checking your Strava data...")
+    source = await _coach.get_source(chat_id)
+    status = await update.message.reply_text(f"Checking your {SOURCE_NAMES[source]} data...")
 
     try:
         reply = await _coach.chat(chat_id, user_message)
@@ -164,8 +211,8 @@ def check_setup():
         print("Copy .env.example to .env and fill in your credentials.")
         sys.exit(1)
 
-    if not config.access_token or not config.refresh_token:
-        print("Strava not authenticated yet. Run:  python auth.py")
+    if not config.available_sources():
+        print(SOURCE_SETUP_HELP)
         sys.exit(1)
 
     if not os.environ.get("TELEGRAM_BOT_TOKEN"):
@@ -192,6 +239,8 @@ def main():
     app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(CommandHandler("memory", cmd_memory))
     app.add_handler(CommandHandler("clearmemory", cmd_clearmemory))
+    app.add_handler(CommandHandler("source", cmd_source))
+    app.add_handler(CallbackQueryHandler(handle_source_choice, pattern=r"^source:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info("Bot starting...")

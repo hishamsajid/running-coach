@@ -1,15 +1,14 @@
-"""Reusable coaching session — wraps the MCP connection and Claude client.
+"""Reusable coaching session — wraps the MCP connections and Claude client.
 
 One session can serve multiple chats (e.g. a Telegram bot) by maintaining
-per-chat conversation history. The MCP subprocess stays alive for the
-lifetime of the session.
+per-chat conversation history. One MCP subprocess per data source (Strava,
+Garmin) stays alive for the lifetime of the session, and each chat uses one.
 """
 import asyncio
 import json
 import logging
 import os
 import sys
-from contextlib import AsyncExitStack
 from pathlib import Path
 
 from anthropic import AsyncAnthropic, RateLimitError
@@ -18,6 +17,7 @@ from mcp.client.stdio import stdio_client
 
 import db
 from coach.prompts import build_cached_system
+from config import get_config
 
 logger = logging.getLogger(__name__)
 
@@ -34,13 +34,16 @@ _MAX_HISTORY = 10
 _MAX_HISTORY_CHARS = 40_000
 
 # Truncate large tool results to keep token counts under control.
-# Strava API responses can be very large JSON blobs.
+# Activity API responses can be very large JSON blobs.
 _MAX_TOOL_RESULT_CHARS = 3000
 
 # Tool results older than this many recent messages are compressed to a
 # placeholder before sending to the API. Claude has already synthesised
 # older results into its replies — the raw JSON is no longer needed.
 _KEEP_FULL_TOOL_RESULTS = 6
+
+# Seconds to wait for an MCP server to start before giving up on that source
+_SERVER_START_TIMEOUT = 60
 
 _SAVE_MEMORY_TOOL = {
     "name": "save_memory",
@@ -138,22 +141,24 @@ def _serialize_messages(messages: list) -> list:
 class CoachSession:
     def __init__(self):
         self._client = AsyncAnthropic()
-        self._mcp_session: ClientSession | None = None
-        self._tools: list[dict] = []
+        self._sessions: dict[str, ClientSession] = {}  # keyed by data source
+        self._tools: dict[str, list[dict]] = {}  # keyed by data source
+        self._sources: dict[int, str | None] = {}  # chosen source per chat
         self._histories: dict[int, list] = {}
         self._memories: dict[int, list[str]] = {}
-        self._exit_stack = AsyncExitStack()
+        self._server_tasks: list[asyncio.Task] = []
+        self._stopping = asyncio.Event()
 
-    def _build_system(self, chat_id: int) -> list:
+    def _build_system(self, chat_id: int, source: str) -> list:
         """Build the system prompt, injecting today's date and known facts about the athlete."""
         from datetime import date
-        today = date.today().strftime("%Y-%m-%d")
+        today = date.today().strftime("%A %Y-%m-%d")
         facts = self._memories.get(chat_id, [])
         extra_parts = [f"Today's date is {today}."]
         if facts:
             facts_text = "\n".join(f"- {f}" for f in facts)
             extra_parts.append(f"\nWhat you already know about this athlete:\n{facts_text}")
-        return build_cached_system("\n".join(extra_parts))
+        return build_cached_system(source, "\n".join(extra_parts))
 
     async def _handle_save_memory(self, chat_id: int, fact: str) -> str:
         """Persist a new memory fact and return a confirmation."""
@@ -167,40 +172,132 @@ class CoachSession:
         return json.dumps({"saved": fact})
 
     async def start(self):
-        """Start the MCP server subprocess and initialise the session."""
-        server_script = str(PROJECT_ROOT / "strava_mcp" / "server.py")
+        """Start one MCP server subprocess per configured data source.
+
+        A source that fails to start is logged and skipped, so the bot still
+        works with the others.
+        """
+        loop = asyncio.get_running_loop()
+        ready = []
+        for source in get_config().available_sources():
+            started = loop.create_future()
+            ready.append(started)
+            self._server_tasks.append(
+                asyncio.create_task(self._run_server(source, started))
+            )
+        await asyncio.gather(*ready)
+        if not self._sessions:
+            await self.stop()
+            raise RuntimeError("No data source could be started")
+
+    async def _run_server(self, source: str, started: asyncio.Future):
+        """Own one MCP subprocess from start to stop.
+
+        The MCP contexts must be closed by the task that opened them, so each
+        server lives in its own task until stop() is called.
+        """
         server_params = StdioServerParameters(
             command=sys.executable,
-            args=[server_script],
+            args=[str(PROJECT_ROOT / f"{source}_mcp" / "server.py")],
             env=os.environ.copy(),
         )
-        read, write = await self._exit_stack.enter_async_context(
-            stdio_client(server_params)
-        )
-        self._mcp_session = await self._exit_stack.enter_async_context(
-            ClientSession(read, write)
-        )
-        await self._mcp_session.initialize()
+        try:
+            async with (
+                stdio_client(server_params) as (read, write),
+                ClientSession(read, write) as session,
+            ):
+                async with asyncio.timeout(_SERVER_START_TIMEOUT):
+                    await session.initialize()
+                    tools_result = await session.list_tools()
+                self._tools[source] = self._build_tools(tools_result.tools)
+                self._sessions[source] = session
+                logger.info("%s MCP server ready", source)
+                started.set_result(None)
+                await self._stopping.wait()
+        except Exception:
+            logger.exception("%s MCP server failed", source)
+        finally:
+            self._sessions.pop(source, None)
+            if not started.done():
+                started.set_result(None)
 
-        tools_result = await self._mcp_session.list_tools()
-        self._tools = [
+    @staticmethod
+    def _build_tools(mcp_tools: list) -> list[dict]:
+        """Convert MCP tool definitions to the Anthropic format and add save_memory."""
+        tools = [
             {
                 "name": tool.name,
                 "description": tool.description,
                 "input_schema": tool.inputSchema,
             }
-            for tool in tools_result.tools
-        ] + [_SAVE_MEMORY_TOOL]
-
+            for tool in mcp_tools
+        ]
         # Mark the last tool as a cache breakpoint so the entire tools list is
         # cached.  Tool definitions are static for the lifetime of the session
         # and can be 1 500–3 000 tokens — caching them saves cost on every call.
-        if self._tools:
-            self._tools[-1] = {**self._tools[-1], "cache_control": {"type": "ephemeral"}}
+        return tools + [{**_SAVE_MEMORY_TOOL, "cache_control": {"type": "ephemeral"}}]
 
     async def stop(self):
-        """Shut down the MCP server subprocess."""
-        await self._exit_stack.aclose()
+        """Shut down the MCP server subprocesses."""
+        self._stopping.set()
+        await asyncio.gather(*self._server_tasks)
+
+    def available_sources(self) -> list[str]:
+        """Return the data sources that are running, in a stable order."""
+        return [s for s in get_config().available_sources() if s in self._sessions]
+
+    async def get_source(self, chat_id: int) -> str:
+        """Return the chat's data source, or the default if unset or unavailable."""
+        if chat_id not in self._sources:
+            try:
+                self._sources[chat_id] = await db.load_source(chat_id)
+            except Exception:
+                logger.exception("Could not load the data source for chat %s", chat_id)
+        available = self.available_sources()
+        if not available:
+            raise RuntimeError("No data source is running")
+        for source in (self._sources.get(chat_id), get_config().default_source()):
+            if source in available:
+                return source
+        return available[0]
+
+    async def set_source(self, chat_id: int, source: str) -> bool:
+        """Switch the chat's data source. Returns False if it was already active.
+
+        Switching clears the conversation, because activity IDs and data from one
+        source are meaningless in the other. Athlete memory is kept.
+        """
+        if source not in self.available_sources():
+            raise ValueError(f"Data source not available: {source}")
+        changed = source != await self.get_source(chat_id)
+        self._sources[chat_id] = source
+        if changed:
+            # An empty list, not a removed entry, so old history is never reloaded
+            self._histories[chat_id] = []
+        try:
+            await db.save_source(chat_id, source)
+            if changed:
+                await db.clear_history(chat_id)
+        except Exception:
+            # The in-memory switch already applies; it just may not survive a restart
+            logger.exception("Could not save the data source for chat %s", chat_id)
+        return changed
+
+    async def _load_chat(self, chat_id: int):
+        """Load history and memory from the database if not already in memory.
+
+        They are loaded independently: clearing the history must not discard the
+        athlete facts, which only exist in memory when there is no database.
+        """
+        for cache, load in (
+            (self._histories, db.load_history),
+            (self._memories, db.load_memory),
+        ):
+            if chat_id not in cache:
+                try:
+                    cache[chat_id] = await load(chat_id)
+                except Exception:
+                    cache[chat_id] = []
 
     async def chat(self, chat_id: int, user_message: str) -> str:
         """Process one user message and return the coach's reply.
@@ -208,15 +305,8 @@ class CoachSession:
         History is loaded from the database on first message per chat (falling
         back to in-memory if DB is unavailable), then persisted after each reply.
         """
-        if chat_id not in self._histories:
-            try:
-                self._histories[chat_id], self._memories[chat_id] = await asyncio.gather(
-                    db.load_history(chat_id),
-                    db.load_memory(chat_id),
-                )
-            except Exception:
-                self._histories[chat_id] = []
-                self._memories[chat_id] = []
+        await self._load_chat(chat_id)
+        source = await self.get_source(chat_id)
 
         messages = self._histories[chat_id]
         messages.append({"role": "user", "content": user_message})
@@ -230,8 +320,8 @@ class CoachSession:
                     response = await self._client.messages.create(
                         model="claude-sonnet-4-6",
                         max_tokens=4096,
-                        system=self._build_system(chat_id),
-                        tools=self._tools,
+                        system=self._build_system(chat_id, source),
+                        tools=self._tools[source],
                         messages=api_messages,
                     )
                     break
@@ -281,7 +371,7 @@ class CoachSession:
                                     chat_id, block.input.get("fact", "")
                                 )
                             else:
-                                result = await self._mcp_session.call_tool(
+                                result = await self._sessions[source].call_tool(
                                     block.name, block.input
                                 )
                                 content = result.content[0].text if result.content else "{}"
@@ -312,8 +402,9 @@ class CoachSession:
         self._histories.pop(chat_id, None)
         await db.clear_history(chat_id)
 
-    def get_memory(self, chat_id: int) -> list[str]:
-        """Return the current in-memory facts for a chat."""
+    async def get_memory(self, chat_id: int) -> list[str]:
+        """Return the stored facts for a chat, loading them if needed."""
+        await self._load_chat(chat_id)
         return self._memories.get(chat_id, [])
 
     async def clear_memory(self, chat_id: int):
