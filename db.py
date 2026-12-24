@@ -1,4 +1,4 @@
-"""PostgreSQL persistence for chat history.
+"""PostgreSQL persistence for chat history, athlete memory and settings.
 
 Uses asyncpg for async database access. If DATABASE_URL is not set,
 all functions are no-ops and the bot falls back to in-memory history.
@@ -29,6 +29,14 @@ _CREATE_MEMORY_TABLE = """
     )
 """
 
+_CREATE_SETTINGS_TABLE = """
+    CREATE TABLE IF NOT EXISTS chat_settings (
+        chat_id BIGINT PRIMARY KEY,
+        source TEXT NOT NULL,
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+    )
+"""
+
 
 def is_available() -> bool:
     return _pool is not None
@@ -46,6 +54,7 @@ async def init_pool():
         async with _pool.acquire() as conn:
             await conn.execute(_CREATE_TABLE)
             await conn.execute(_CREATE_MEMORY_TABLE)
+            await conn.execute(_CREATE_SETTINGS_TABLE)
         logger.info("Database pool initialised")
     except Exception:
         logger.exception("Failed to connect to database — chat history will not persist")
@@ -126,4 +135,29 @@ async def clear_memory(chat_id: int):
         return
     await _pool.execute(
         "DELETE FROM user_memory WHERE chat_id = $1", chat_id
+    )
+
+
+async def load_source(chat_id: int) -> str | None:
+    """Return the data source chosen for a chat, or None if never set."""
+    if not _pool:
+        return None
+    return await _pool.fetchval(
+        "SELECT source FROM chat_settings WHERE chat_id = $1", chat_id
+    )
+
+
+async def save_source(chat_id: int, source: str):
+    """Upsert the data source for a chat."""
+    if not _pool:
+        return
+    await _pool.execute(
+        """
+        INSERT INTO chat_settings (chat_id, source, updated_at)
+        VALUES ($1, $2, NOW())
+        ON CONFLICT (chat_id) DO UPDATE
+            SET source = $2, updated_at = NOW()
+        """,
+        chat_id,
+        source,
     )
