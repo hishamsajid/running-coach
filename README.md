@@ -35,6 +35,10 @@ Claude calls Garmin and Strava tools via the [Model Context Protocol (MCP)](http
 
 Conversation history and athlete memory are persisted per chat in PostgreSQL (when `DATABASE_URL` is set) so context survives bot restarts and redeployments. Falls back to in-memory if no database is configured.
 
+### Model
+
+The coach uses Claude Sonnet 4.6 (`claude-sonnet-4-6`). The model name is set in `coach/agent.py` for the bot and `coach/cli.py` for the CLI.
+
 ## Prerequisites
 
 - Python 3.11+
