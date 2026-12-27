@@ -11,6 +11,9 @@ load_dotenv(PROJECT_ROOT / ".env")
 # Data sources and their display names
 SOURCE_NAMES = {"strava": "Strava", "garmin": "Garmin"}
 
+# Language models and their display names
+MODEL_NAMES = {"claude": "Claude", "qwen": "Qwen"}
+
 SOURCE_SETUP_HELP = (
     "Set up at least one data source:\n"
     "  Garmin: set GARMIN_API_KEY in .env\n"
@@ -25,6 +28,9 @@ class Config:
         self.client_id = os.environ.get("STRAVA_CLIENT_ID")
         self.client_secret = os.environ.get("STRAVA_CLIENT_SECRET")
         self.garmin_api_key = os.environ.get("GARMIN_API_KEY")
+        # Self-hosted Qwen is optional; see available_models()
+        self.ollama_base_url = os.environ.get("OLLAMA_BASE_URL")
+        self.ollama_model = os.environ.get("OLLAMA_MODEL")
         self._load_tokens()
 
     def available_sources(self) -> list[str]:
@@ -48,6 +54,18 @@ class Config:
         if preferred in sources:
             return preferred
         return sources[0] if sources else None
+
+    def available_models(self) -> list[str]:
+        """Return the language models that are fully configured."""
+        models = ["claude"]
+        if self.ollama_base_url and self.ollama_model:
+            models.append("qwen")
+        return models
+
+    def default_model(self) -> str:
+        """Return DEFAULT_MODEL if it is configured, else Claude."""
+        preferred = os.environ.get("DEFAULT_MODEL", "").strip().lower()
+        return preferred if preferred in self.available_models() else "claude"
 
     def _load_tokens(self):
         if TOKENS_FILE.exists():

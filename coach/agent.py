@@ -1,4 +1,4 @@
-"""Reusable coaching session — wraps the MCP connections and Claude client.
+"""Reusable coaching session — wraps the MCP connections and the language model.
 
 One session can serve multiple chats (e.g. a Telegram bot) by maintaining
 per-chat conversation history. One MCP subprocess per data source (Strava,
@@ -11,11 +11,12 @@ import os
 import sys
 from pathlib import Path
 
-from anthropic import AsyncAnthropic, RateLimitError
+from anthropic import RateLimitError
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 import db
+from coach.models import content_to_dicts, create_message
 from coach.prompts import build_cached_system
 from config import get_config
 
@@ -140,10 +141,10 @@ def _serialize_messages(messages: list) -> list:
 
 class CoachSession:
     def __init__(self):
-        self._client = AsyncAnthropic()
         self._sessions: dict[str, ClientSession] = {}  # keyed by data source
         self._tools: dict[str, list[dict]] = {}  # keyed by data source
         self._sources: dict[int, str | None] = {}  # chosen source per chat
+        self._models: dict[int, str | None] = {}  # chosen language model per chat
         self._histories: dict[int, list] = {}
         self._memories: dict[int, list[str]] = {}
         self._server_tasks: list[asyncio.Task] = []
@@ -283,6 +284,37 @@ class CoachSession:
             logger.exception("Could not save the data source for chat %s", chat_id)
         return changed
 
+    def available_models(self) -> list[str]:
+        """Return the language models that are configured."""
+        return get_config().available_models()
+
+    async def get_model(self, chat_id: int) -> str:
+        """Return the chat's language model, or the default if unset or unavailable."""
+        if chat_id not in self._models:
+            try:
+                self._models[chat_id] = await db.load_model(chat_id)
+            except Exception:
+                logger.exception("Could not load the model for chat %s", chat_id)
+        model = self._models.get(chat_id)
+        return model if model in self.available_models() else get_config().default_model()
+
+    async def set_model(self, chat_id: int, model: str) -> bool:
+        """Switch the chat's language model. Returns False if it was already active.
+
+        The conversation is kept, so the new model continues where the last one
+        left off and is sent the recent history with the next message.
+        """
+        if model not in self.available_models():
+            raise ValueError(f"Model not available: {model}")
+        changed = model != await self.get_model(chat_id)
+        self._models[chat_id] = model
+        try:
+            await db.save_model(chat_id, model)
+        except Exception:
+            # The in-memory switch already applies; it just may not survive a restart
+            logger.exception("Could not save the model for chat %s", chat_id)
+        return changed
+
     async def _load_chat(self, chat_id: int):
         """Load history and memory from the database if not already in memory.
 
@@ -304,22 +336,23 @@ class CoachSession:
 
         History is loaded from the database on first message per chat (falling
         back to in-memory if DB is unavailable), then persisted after each reply.
+        The history is only updated once there is a reply, so a failed message
+        never leaves a half-finished exchange behind.
         """
         await self._load_chat(chat_id)
         source = await self.get_source(chat_id)
+        model = await self.get_model(chat_id)
 
-        messages = self._histories[chat_id]
-        messages.append({"role": "user", "content": user_message})
-        self._histories[chat_id] = _truncate(messages)
-        messages = self._histories[chat_id]
+        messages = _truncate(
+            self._histories[chat_id] + [{"role": "user", "content": user_message}]
+        )
 
         while True:
             for attempt in range(3):
                 try:
                     api_messages = _compress_old_tool_results(messages)
-                    response = await self._client.messages.create(
-                        model="claude-sonnet-4-6",
-                        max_tokens=4096,
+                    response = await create_message(
+                        model,
                         system=self._build_system(chat_id, source),
                         tools=self._tools[source],
                         messages=api_messages,
@@ -334,22 +367,25 @@ class CoachSession:
 
             u = response.usage
             logger.info(
-                "tokens chat_id=%s in=%d out=%d cache_write=%d cache_read=%d",
+                "tokens chat_id=%s model=%s in=%d out=%d cache_write=%d cache_read=%d",
                 chat_id,
+                model,
                 u.input_tokens,
                 u.output_tokens,
-                getattr(u, "cache_creation_input_tokens", 0),
-                getattr(u, "cache_read_input_tokens", 0),
+                getattr(u, "cache_creation_input_tokens", 0) or 0,
+                getattr(u, "cache_read_input_tokens", 0) or 0,
             )
 
             if response.stop_reason == "end_turn":
                 text = next(
                     (b.text for b in response.content if b.type == "text"), ""
                 )
-                messages.append({"role": "assistant", "content": [
-                    b.model_dump() if hasattr(b, "model_dump") else b
-                    for b in response.content
-                ]})
+                if not text:
+                    return ""
+                messages.append(
+                    {"role": "assistant", "content": content_to_dicts(response.content)}
+                )
+                self._histories[chat_id] = messages
                 try:
                     await db.save_history(chat_id, _serialize_messages(messages))
                 except Exception:
@@ -357,10 +393,9 @@ class CoachSession:
                 return text
 
             elif response.stop_reason == "tool_use":
-                messages.append({"role": "assistant", "content": [
-                    b.model_dump() if hasattr(b, "model_dump") else b
-                    for b in response.content
-                ]})
+                messages.append(
+                    {"role": "assistant", "content": content_to_dicts(response.content)}
+                )
                 tool_results = []
 
                 for block in response.content:
@@ -391,10 +426,7 @@ class CoachSession:
                 messages.append({"role": "user", "content": tool_results})
 
             else:
-                messages.append({"role": "assistant", "content": [
-                    b.model_dump() if hasattr(b, "model_dump") else b
-                    for b in response.content
-                ]})
+                logger.warning("%s stopped early: %s", model, response.stop_reason)
                 return ""
 
     async def clear_history(self, chat_id: int):

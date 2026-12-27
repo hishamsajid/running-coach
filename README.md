@@ -1,11 +1,12 @@
 # Running Coach
 
-An AI-powered running coach that connects to your Garmin or Strava account and gives data-driven training advice via a Telegram bot or CLI. Powered by Claude (Anthropic), the Garmin Connect Personal API and the Strava API.
+An AI-powered running coach that connects to your Garmin or Strava account and gives data-driven training advice via a Telegram bot or CLI. Powered by Claude (Anthropic) or your own Qwen model, the Garmin Connect Personal API and the Strava API.
 
 ## Features
 
 - Analyses your actual training history before giving advice
 - Works with Garmin, Strava or both, and switches between them with `/source`
+- Works with Claude or a self-hosted Qwen model, and switches between them with `/model`
 - With Garmin, also considers recovery: resting heart rate, stress, Body Battery, sleep and HRV
 - Flags injury risk patterns (volume spikes, too many hard days, no recovery)
 - Suggests specific workouts with targets (pace, distance, rest intervals)
@@ -17,8 +18,9 @@ An AI-powered running coach that connects to your Garmin or Strava account and g
 
 ```
 bot.py / cli.py              ← entry points
-coach/agent.py               ← CoachSession: Claude agent + MCP + memory (used by bot)
+coach/agent.py               ← CoachSession: agent loop + MCP + memory (used by bot)
 coach/cli.py                 ← CLI-specific agent loop
+coach/models.py              ← sends requests to Claude or Qwen
 coach/prompts.py             ← shared system prompt used by both interfaces
 db.py                        ← PostgreSQL connection pool + history/memory CRUD
 garmin_mcp/server.py         ← MCP server exposing Garmin as tools (subprocess)
@@ -31,13 +33,21 @@ config.py                    ← credentials + token management
 auth.py                      ← one-time Strava OAuth flow
 ```
 
-Claude calls Garmin and Strava tools via the [Model Context Protocol (MCP)](https://modelcontextprotocol.io). Each configured source has its own MCP server, running as a subprocess that communicates over stdio.
+The model calls Garmin and Strava tools via the [Model Context Protocol (MCP)](https://modelcontextprotocol.io). Each configured source has its own MCP server, running as a subprocess that communicates over stdio.
 
 Conversation history and athlete memory are persisted per chat in PostgreSQL (when `DATABASE_URL` is set) so context survives bot restarts and redeployments. Falls back to in-memory if no database is configured.
 
 ### Model
 
-The coach uses Claude Sonnet 4.6 (`claude-sonnet-4-6`). The model name is set in `coach/agent.py` for the bot and `coach/cli.py` for the CLI.
+The coach uses Claude Sonnet 4.6 (`claude-sonnet-4-6`). The model name is set in `coach/models.py`.
+
+It can also use a Qwen model that you host in [Ollama](https://ollama.com), through Ollama's Anthropic-compatible API. To set it up:
+
+1. Pick a model that supports tools: `ollama show <model>` should list `tools` under Capabilities.
+2. Give Ollama a context length of at least 32768, for example with `OLLAMA_CONTEXT_LENGTH=32768`. The default can be as low as 4k tokens, which is too small for the coach.
+3. Set `OLLAMA_BASE_URL` and `OLLAMA_MODEL` in `.env`. If the bot runs in Docker, Ollama's container must share a network with it, and the URL uses the container's name.
+
+Switching with `/model` keeps the conversation. If Qwen can't answer, the bot says so and never falls back to Claude by itself. The first reply after a quiet period can take minutes while Ollama loads the model.
 
 ## Prerequisites
 
@@ -101,6 +111,9 @@ GARMIN_API_KEY=""            # for Garmin
 STRAVA_CLIENT_ID=""          # for Strava: strava.com/settings/api
 STRAVA_CLIENT_SECRET=""      # for Strava: strava.com/settings/api
 DEFAULT_SOURCE=""            # optional: garmin or strava
+OLLAMA_BASE_URL=""           # optional, for Qwen: e.g. http://ollama:11434
+OLLAMA_MODEL=""              # optional, for Qwen: exact name from "ollama list"
+DEFAULT_MODEL=""             # optional: claude or qwen
 TELEGRAM_BOT_TOKEN=""        # from @BotFather
 TELEGRAM_ALLOWED_USER_ID=""  # from @userinfobot
 ```
@@ -130,6 +143,7 @@ Send your bot a message on Telegram.
 | Command | Description |
 |---|---|
 | `/source` | Switch between Garmin and Strava. Clears the conversation but keeps memory |
+| `/model` | Switch between Claude and Qwen. Keeps the conversation and memory |
 | `/reset` | Clear conversation history and start fresh |
 | `/memory` | View what the bot remembers about you |
 | `/clearmemory` | Wipe all stored memory facts |
@@ -139,6 +153,7 @@ Send your bot a message on Telegram.
 ```bash
 python cli.py                   # uses the default source
 python cli.py --source garmin   # or strava
+python cli.py --model qwen      # or claude
 ```
 
 Type your questions at the prompt. Type `quit` to exit.
@@ -274,8 +289,9 @@ running-coach/
 ├── .env.example                 # Environment variable template
 ├── db.py                        # PostgreSQL connection pool + history/memory CRUD
 ├── coach/
-│   ├── agent.py                 # CoachSession: Claude agent + MCP + memory (used by bot)
+│   ├── agent.py                 # CoachSession: agent loop + MCP + memory (used by bot)
 │   ├── cli.py                   # CLI agent loop
+│   ├── models.py                # Sends requests to Claude or Qwen
 │   └── prompts.py               # Shared system prompt
 ├── weather.py                   # Weather lookup shared by both MCP servers
 ├── garmin_mcp/
@@ -289,7 +305,7 @@ running-coach/
 
 ## Available Tools
 
-Claude gets the tools for the active source, plus `save_memory`, which stores an important fact about the athlete across conversations.
+The model gets the tools for the active source, plus `save_memory`, which stores an important fact about the athlete across conversations.
 
 ### Garmin
 
@@ -325,4 +341,4 @@ Strava can mark an API app as inactive, reportedly when its owner has no paid su
 
 ## Your Data
 
-The coach sends the training and health data it looks up to Anthropic so Claude can answer. With a database configured, recent lookups are also stored as part of the conversation in `chat_history`. Only the most recent messages are kept, and `/reset` deletes them. Activity recordings are read in memory and never saved.
+The coach sends the training and health data it looks up to the active model. With Claude, that means Anthropic. With Qwen, it goes only to your Ollama server. Switching from Qwen to Claude sends the recent conversation to Anthropic, including data Qwen looked up, unless you use `/reset` first. With a database configured, recent lookups are also stored as part of the conversation in `chat_history`. Only the most recent messages are kept, and `/reset` deletes them. Activity recordings are read in memory and never saved.

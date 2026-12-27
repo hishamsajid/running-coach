@@ -32,9 +32,17 @@ _CREATE_MEMORY_TABLE = """
 _CREATE_SETTINGS_TABLE = """
     CREATE TABLE IF NOT EXISTS chat_settings (
         chat_id BIGINT PRIMARY KEY,
-        source TEXT NOT NULL,
+        source TEXT,
+        model TEXT,
         updated_at TIMESTAMPTZ DEFAULT NOW()
     )
+"""
+
+# Upgrades tables created before the model could be chosen
+_MIGRATE_SETTINGS_TABLE = """
+    ALTER TABLE chat_settings
+        ADD COLUMN IF NOT EXISTS model TEXT,
+        ALTER COLUMN source DROP NOT NULL
 """
 
 
@@ -55,6 +63,7 @@ async def init_pool():
             await conn.execute(_CREATE_TABLE)
             await conn.execute(_CREATE_MEMORY_TABLE)
             await conn.execute(_CREATE_SETTINGS_TABLE)
+            await conn.execute(_MIGRATE_SETTINGS_TABLE)
         logger.info("Database pool initialised")
     except Exception:
         logger.exception("Failed to connect to database — chat history will not persist")
@@ -160,4 +169,29 @@ async def save_source(chat_id: int, source: str):
         """,
         chat_id,
         source,
+    )
+
+
+async def load_model(chat_id: int) -> str | None:
+    """Return the language model chosen for a chat, or None if never set."""
+    if not _pool:
+        return None
+    return await _pool.fetchval(
+        "SELECT model FROM chat_settings WHERE chat_id = $1", chat_id
+    )
+
+
+async def save_model(chat_id: int, model: str):
+    """Upsert the language model for a chat."""
+    if not _pool:
+        return
+    await _pool.execute(
+        """
+        INSERT INTO chat_settings (chat_id, model, updated_at)
+        VALUES ($1, $2, NOW())
+        ON CONFLICT (chat_id) DO UPDATE
+            SET model = $2, updated_at = NOW()
+        """,
+        chat_id,
+        model,
     )

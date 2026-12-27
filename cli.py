@@ -7,6 +7,7 @@ Usage:
     # Every subsequent run:
     python cli.py
     python cli.py --source garmin
+    python cli.py --model qwen
 """
 import argparse
 import asyncio
@@ -16,7 +17,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from config import SOURCE_NAMES, SOURCE_SETUP_HELP, get_config
+from config import MODEL_NAMES, SOURCE_NAMES, SOURCE_SETUP_HELP, get_config
 
 
 def check_setup(source: str | None) -> str:
@@ -37,6 +38,16 @@ def check_setup(source: str | None) -> str:
     return source
 
 
+def check_model(model: str | None) -> str:
+    """Return the language model to use, or exit with instructions if it isn't set up."""
+    config = get_config()
+    model = model or config.default_model()
+    if model not in config.available_models():
+        print(f"{MODEL_NAMES[model]} is not set up yet. Set OLLAMA_BASE_URL and OLLAMA_MODEL in .env")
+        sys.exit(1)
+    return model
+
+
 def main():
     parser = argparse.ArgumentParser(description="Running Coach CLI")
     parser.add_argument(
@@ -44,12 +55,19 @@ def main():
         choices=list(SOURCE_NAMES),
         help="where to read training data from (default: DEFAULT_SOURCE, or the first one set up)",
     )
-    source = check_setup(parser.parse_args().source)
+    parser.add_argument(
+        "--model",
+        choices=list(MODEL_NAMES),
+        help="which language model to use (default: DEFAULT_MODEL, or Claude)",
+    )
+    args = parser.parse_args()
+    source = check_setup(args.source)
+    model = check_model(args.model)
 
     from coach.cli import run_agent
 
     try:
-        asyncio.run(run_agent(source))
+        asyncio.run(run_agent(source, model))
     except KeyboardInterrupt:
         print("\nGoodbye! Keep running!")
 
