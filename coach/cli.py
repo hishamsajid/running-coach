@@ -4,19 +4,20 @@ import os
 import sys
 from pathlib import Path
 
-from anthropic import AsyncAnthropic
+from anthropic import APIError
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from datetime import date
 
+from coach.models import content_to_dicts, create_message
 from coach.prompts import build_cached_system
-from config import SOURCE_NAMES
+from config import MODEL_NAMES, SOURCE_NAMES
 
 PROJECT_ROOT = Path(__file__).parent.parent
 
 
-async def run_agent(source: str):
+async def run_agent(source: str, model: str):
     cached_system = build_cached_system(source, f"Today's date is {date.today().strftime('%A %Y-%m-%d')}.")
     server_script = str(PROJECT_ROOT / f"{source}_mcp" / "server.py")
 
@@ -25,8 +26,6 @@ async def run_agent(source: str):
         args=[server_script],
         env=os.environ.copy(),
     )
-
-    client = AsyncAnthropic()
 
     async with stdio_client(server_params) as (read, write):
         async with ClientSession(read, write) as mcp_session:
@@ -45,7 +44,7 @@ async def run_agent(source: str):
             messages = []
             event_loop = asyncio.get_event_loop()
 
-            print(f"Running Coach is ready, using {SOURCE_NAMES[source]}. Ask me anything about your training.")
+            print(f"Running Coach is ready, using {MODEL_NAMES[model]} with {SOURCE_NAMES[source]} data. Ask me anything about your training.")
             print("Type 'quit' to exit.\n")
 
             while True:
@@ -63,17 +62,22 @@ async def run_agent(source: str):
                     print("Goodbye! Keep running!")
                     break
 
+                turn_start = len(messages)
                 messages.append({"role": "user", "content": user_input})
 
-                # Inner agentic loop — runs until Claude stops calling tools
+                # Inner agentic loop — runs until the model stops calling tools
                 while True:
-                    response = await client.messages.create(
-                        model="claude-sonnet-4-6",
-                        max_tokens=4096,
-                        system=cached_system,
-                        tools=anthropic_tools,
-                        messages=messages,
-                    )
+                    try:
+                        response = await create_message(
+                            model,
+                            system=cached_system,
+                            tools=anthropic_tools,
+                            messages=messages,
+                        )
+                    except APIError as e:
+                        print(f"\n{MODEL_NAMES[model]} couldn't answer: {e}\n")
+                        del messages[turn_start:]  # forget the failed turn
+                        break
 
                     if response.stop_reason == "end_turn":
                         text = next(
@@ -83,13 +87,13 @@ async def run_agent(source: str):
                         if text:
                             print(f"\nCoach: {text}\n")
                         messages.append(
-                            {"role": "assistant", "content": response.content}
+                            {"role": "assistant", "content": content_to_dicts(response.content)}
                         )
                         break
 
                     elif response.stop_reason == "tool_use":
                         messages.append(
-                            {"role": "assistant", "content": response.content}
+                            {"role": "assistant", "content": content_to_dicts(response.content)}
                         )
                         tool_results = []
 
@@ -121,6 +125,6 @@ async def run_agent(source: str):
                     else:
                         # Unexpected stop reason — surface it and exit inner loop
                         messages.append(
-                            {"role": "assistant", "content": response.content}
+                            {"role": "assistant", "content": content_to_dicts(response.content)}
                         )
                         break

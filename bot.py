@@ -27,9 +27,9 @@ from telegram.ext import (
     filters,
 )
 
-from anthropic import RateLimitError
+from anthropic import APIError, RateLimitError
 
-from config import SOURCE_NAMES, SOURCE_SETUP_HELP, get_config
+from config import MODEL_NAMES, SOURCE_NAMES, SOURCE_SETUP_HELP, get_config
 from coach.agent import CoachSession
 import db
 
@@ -80,6 +80,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Running Coach is ready! Ask me anything about your training.\n\n"
         "/source — switch between Strava and Garmin\n"
+        "/model — switch between Claude and Qwen\n"
         "/reset — clear conversation history\n"
         "/memory — view what I remember about you\n"
         "/clearmemory — wipe my memory"
@@ -157,6 +158,51 @@ async def handle_source_choice(update: Update, context: ContextTypes.DEFAULT_TYP
     )
 
 
+async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_allowed(update):
+        return
+    current = await _coach.get_model(update.effective_chat.id)
+    models = _coach.available_models()
+    if len(models) == 1:
+        await update.message.reply_text(
+            f"I'm using {MODEL_NAMES[current]}, the only model available right now."
+        )
+        return
+    buttons = [
+        InlineKeyboardButton(
+            f"✓ {MODEL_NAMES[m]}" if m == current else MODEL_NAMES[m],
+            callback_data=f"model:{m}",
+        )
+        for m in models
+    ]
+    await update.message.reply_text(
+        f"I'm using {MODEL_NAMES[current]}. Which model should I use?\n\n"
+        "Our recent conversation carries over to the new model, including any training "
+        "data in it. To avoid that, send /reset before your next message.",
+        reply_markup=InlineKeyboardMarkup([buttons]),
+    )
+
+
+async def handle_model_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_allowed(update):
+        return
+    query = update.callback_query
+    await query.answer()  # stops the button's loading animation
+    model = query.data.split(":", 1)[1]
+    try:
+        changed = await _coach.set_model(update.effective_chat.id, model)
+    except ValueError:
+        # An old button for a model that has since been removed
+        await query.edit_message_text("That model isn't available any more. Try /model again.")
+        return
+    name = MODEL_NAMES[model]
+    await query.edit_message_text(
+        f"Switched to {name}. We can carry on where we left off."
+        if changed
+        else f"Still using {name}. Nothing changed."
+    )
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _is_allowed(update):
         return
@@ -164,6 +210,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_message = update.message.text
 
     source = await _coach.get_source(chat_id)
+    model = await _coach.get_model(chat_id)
     status = await update.message.reply_text(f"Checking your {SOURCE_NAMES[source]} data...")
 
     try:
@@ -179,12 +226,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "I'm being rate limited by the API. Please wait a minute and try again."
         )
-    except Exception:
+    except Exception as e:
         logger.exception("Error processing message from chat %s", chat_id)
         await status.delete()
-        await update.message.reply_text(
-            "Something went wrong on my end. Please try again."
-        )
+        if model == "qwen" and isinstance(e, APIError):
+            text = "Qwen couldn't answer. Please try again, or use /model to switch to Claude."
+        else:
+            text = "Something went wrong on my end. Please try again."
+        await update.message.reply_text(text)
 
 
 async def post_init(application: Application):
@@ -241,6 +290,8 @@ def main():
     app.add_handler(CommandHandler("clearmemory", cmd_clearmemory))
     app.add_handler(CommandHandler("source", cmd_source))
     app.add_handler(CallbackQueryHandler(handle_source_choice, pattern=r"^source:"))
+    app.add_handler(CommandHandler("model", cmd_model))
+    app.add_handler(CallbackQueryHandler(handle_model_choice, pattern=r"^model:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info("Bot starting...")
